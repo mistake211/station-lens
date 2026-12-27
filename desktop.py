@@ -2,12 +2,13 @@ import json
 import sys
 from datetime import datetime
 from pathlib import Path
-from PyQt6.QtCore import Qt, QProcess, QTimer, QUrl, QLockFile, QStandardPaths
-from PyQt6.QtGui import QColor, QDesktopServices
+from PyQt6.QtCore import Qt, QProcess, QTimer, QUrl, QSettings, QLockFile, QStandardPaths
+from PyQt6.QtGui import QColor, QDesktopServices, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QCheckBox, QLineEdit, QDoubleSpinBox, QFormLayout,
-    QTableWidget, QTableWidgetItem, QAbstractItemView, QMessageBox, QScrollArea
+    QTableWidget, QTableWidgetItem, QAbstractItemView, QMessageBox, QScrollArea,
+    QDialog, QDialogButtonBox, QGridLayout
 )
 
 fields = {
@@ -109,8 +110,8 @@ class Window(QWidget):
         self.busy = False
         self.data = self.pilot = None
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(14, 12, 14, 10)
+        root.setSpacing(9)
 
         def row(*widgets):
             layout = QHBoxLayout()
@@ -136,7 +137,7 @@ class Window(QWidget):
         self.scan.clicked.connect(self.toggle_scan)
         self.account = QPushButton("Link EVE character")
         self.account.setCheckable(True)
-        row(QLabel("<b>◈　STATION LENS</b>"), None, self.account, self.hub,
+        row(QLabel("<b>Station Lens</b>"), None, self.account, self.hub,
             self.limit, self.monitor, self.scan)
 
         panel = QWidget()
@@ -158,8 +159,9 @@ class Window(QWidget):
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("color:#ffcf89")
+        self.status.setStyleSheet("color:#ffbd81")
         root.addWidget(self.title)
+        self.status.hide()
         root.addWidget(self.status)
 
         self.debounce = QTimer(self)
@@ -179,6 +181,8 @@ class Window(QWidget):
         budget = spin("budget", 100000000, 9e15)
         budget.setSingleStep(1000000)
         self.metrics = [QLabel("—") for _ in range(4)]
+        for metric in self.metrics:
+            metric.setMinimumWidth(145)
         row(QLabel("Budget · ISK"), budget, None, *self.metrics)
         body = QHBoxLayout()
         root.addLayout(body, 1)
@@ -210,12 +214,19 @@ class Window(QWidget):
         self.show_flagged.toggled.connect(self.filter)
         best = QPushButton("Best first")
         best.clicked.connect(self.rank)
-        for widget in (self.count, self.search, self.funded, self.show_flagged, best):
+        chooser = QPushButton("Columns…")
+        chooser.clicked.connect(self.choose_columns)
+        for widget in (self.count, self.search, self.funded, self.show_flagged, best, chooser):
             toolbar.addWidget(widget)
         self.table = QTableWidget(0, len(columns))
         self.table.setHorizontalHeaderLabels(list(columns.values()))
+        self.settings = QSettings("Station Lens", "Station Lens")
+        self.apply_columns(self.settings.value("hiddenColumns", [], type=list))
         self.table.verticalHeader().hide()
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(27)
+        self.table.verticalHeader().setMinimumSectionSize(22)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -224,19 +235,115 @@ class Window(QWidget):
         right.addWidget(self.table)
         self.note = QLabel()
         self.note.setWordWrap(True)
+        self.note.setObjectName("note")
         root.addWidget(self.note)
+        self.restore_preferences()
         self.worker = QProcess(self)
         self.worker.readyReadStandardOutput.connect(self.receive)
-        self.worker.errorOccurred.connect(lambda: self.status.setText(self.worker.errorString()))
+        self.worker.errorOccurred.connect(lambda: self.set_status(self.worker.errorString()))
         self.worker.finished.connect(self.stopped)
         self.worker.start(node, [str(Path(__file__).with_name("worker.mjs"))])
+
+    def restore_preferences(self):
+        prefs = self.settings
+        if prefs.contains("geometry"):
+            self.restoreGeometry(prefs.value("geometry"))
+        self.hub.setCurrentText(prefs.value("hub", self.hub.currentText()))
+        self.limit.setCurrentText(prefs.value("limit", self.limit.currentText()))
+        self.search.setText(prefs.value("search", "", type=str))
+        self.funded.setChecked(prefs.value("funded", False, type=bool))
+        self.show_flagged.setChecked(prefs.value("showFlagged", True, type=bool))
+        self.account.setChecked(prefs.value("accountExpanded", False, type=bool))
+        sort = prefs.value("sort", "rank")
+        if sort in columns:
+            order = Qt.SortOrder.DescendingOrder if prefs.value("descending", False, type=bool) else Qt.SortOrder.AscendingOrder
+            self.table.sortItems(list(columns).index(sort), order)
+        self.manual_fees = set()
+        for key, box in self.inputs.items():
+            path = "inputs/" + key
+            if prefs.contains(path):
+                box.setValue(prefs.value(path, type=float))
+            if key in ("broker", "tax"):
+                if prefs.contains(path):
+                    self.manual_fees.add(key)
+                box.valueChanged.connect(lambda _, k=key: self.mark_manual(k))
+
+    def mark_manual(self, key):
+        self.manual_fees.add(key)
+        self.rates.setText("Manual fee settings")
+
+    def save_preferences(self):
+        prefs = self.settings
+        prefs.setValue("geometry", self.saveGeometry())
+        prefs.setValue("hub", self.hub.currentText())
+        prefs.setValue("limit", self.limit.currentText())
+        prefs.setValue("monitor", self.monitor.isChecked())
+        prefs.setValue("search", self.search.text())
+        prefs.setValue("funded", self.funded.isChecked())
+        prefs.setValue("showFlagged", self.show_flagged.isChecked())
+        prefs.setValue("accountExpanded", self.account.isChecked())
+        header = self.table.horizontalHeader()
+        prefs.setValue("sort", list(columns)[header.sortIndicatorSection()])
+        prefs.setValue("descending", header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder)
+        for key, box in self.inputs.items():
+            box.interpretText()
+            if key in ("broker", "tax") and key not in self.manual_fees:
+                prefs.remove("inputs/" + key)
+            else:
+                prefs.setValue("inputs/" + key, box.value())
+        prefs.sync()
+
+    def apply_columns(self, hidden):
+        for index, key in enumerate(columns):
+            self.table.setColumnHidden(index, key != "name" and key in hidden)
+
+    def choose_columns(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Visible statistics")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Choose the statistics to display. Item names stay visible."))
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        checks = {}
+        for index, (key, label) in enumerate(columns.items()):
+            if key == "name":
+                continue
+            check = QCheckBox(label)
+            check.setChecked(not self.table.isColumnHidden(index))
+            grid.addWidget(check, len(checks) % 11, len(checks) // 11)
+            checks[key] = check
+
+        def select_all(checked):
+            for check in checks.values():
+                check.setChecked(checked)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        role = QDialogButtonBox.ButtonRole.ActionRole
+        buttons.addButton("Show all", role).clicked.connect(lambda: select_all(True))
+        buttons.addButton("Clear all", role).clicked.connect(lambda: select_all(False))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            hidden = [key for key, check in checks.items() if not check.isChecked()]
+            self.apply_columns(hidden)
+            self.table.resizeColumnsToContents()
+            self.settings.setValue("hiddenColumns", hidden)
+            self.settings.sync()
+
+    def set_status(self, message):
+        self.status.setText(message)
+        self.status.setVisible(bool(message))
 
     def stopped(self):
         self.scan.setEnabled(False)
         self.timer.stop()
-        self.status.setText("Scanner stopped. " + bytes(self.worker.readAllStandardError()).decode()[:300])
+        self.set_status("Scanner stopped. " + bytes(self.worker.readAllStandardError()).decode()[:300])
 
     def closeEvent(self, event):
+        self.save_preferences()
+        self.timer.stop()
         self.worker.closeWriteChannel()
         if not self.worker.waitForFinished(1000):
             self.worker.kill()
@@ -268,7 +375,7 @@ class Window(QWidget):
         if self.busy:
             return
         self.set_busy(True)
-        self.status.setText("Requesting market orders…")
+        self.set_status("Requesting market orders…")
         self.send("scan", hub=self.hub.currentText().lower(), limit=self.limit.currentData())
 
     def set_busy(self, busy):
@@ -281,13 +388,16 @@ class Window(QWidget):
         while self.worker.canReadLine():
             msg = json.loads(bytes(self.worker.readLine()))
             if "status" in msg:
-                self.status.setText(msg["status"])
+                self.set_status(msg["status"])
             if "url" in msg:
                 if not QDesktopServices.openUrl(QUrl(msg["url"])):
-                    self.status.setText("Could not open CCP sign-in.")
+                    self.set_status("Could not open CCP sign-in.")
             if msg.get("done"):
                 self.set_busy(False)
+            initial = "pilot" in msg and "data" in msg
             if "pilot" in msg:
+                if not initial:
+                    self.manual_fees.clear()
                 self.pilot = msg["pilot"]
                 self.unlink.setVisible(bool(self.pilot))
                 self.account.setText(self.pilot["name"] if self.pilot else "Link EVE character")
@@ -296,20 +406,28 @@ class Window(QWidget):
                 self.data = d = msg["data"]
                 self.table.setRowCount(0)
                 self.count.setText("Calculating…")
-                self.hub.setCurrentText(d["hub"].title())
+                if not initial or not self.settings.contains("hub"):
+                    self.hub.setCurrentText(d["hub"].title())
                 label = "Demo · Fictional prices" if d["hub"] == "demo" else d["hub"].title()
                 stamp = datetime.fromisoformat(d["time"]).astimezone()
                 measured = sum((r.get("minutes") or 0) > 0 for r in d["rows"])
                 self.title.setText(f"{label}   ·   {stamp:%b %d, %H:%M}   ·   {len(d['rows'])} of {d['total']} markets")
                 self.note.setText(f"{measured} items with measured competition. Scan 4–30 minutes apart to update rates. Volume is regional. Profit estimates assume both orders fill.")
-                self.rank()
             if "pilot" in msg or "data" in msg:
                 hub = self.data["hub"] if self.data else self.hub.currentText().lower()
                 rates = (self.pilot or {}).get("rates", {}).get(hub, {})
-                self.inputs["broker"].setValue(rates.get("broker", 3))
-                self.inputs["tax"].setValue(rates.get("tax", 7.5))
+                for key, base in (("broker", 3), ("tax", 7.5)):
+                    if key not in self.manual_fees:
+                        box = self.inputs[key]
+                        box.blockSignals(True)
+                        box.setValue(rates.get(key, base))
+                        box.blockSignals(False)
                 self.rates.setText(f"Accounting {rates['accounting']} · Broker Relations {rates['relations']}" if rates else "Base rates")
+                if self.manual_fees:
+                    self.rates.setText("Manual fee settings")
                 self.calculate()
+            if initial and self.settings.value("monitor", False, type=bool):
+                self.monitor.setChecked(True)
             if "items" in msg:
                 self.populate(msg["items"], msg["budget"])
 
@@ -320,9 +438,9 @@ class Window(QWidget):
         cost = sum(i["cost"] for i in items)
         profit = sum(i["profit"] for i in items)
         roi = number(100 * profit / cost) + "%" if cost else "—"
-        for widget, label, value in zip(self.metrics, ("Recommended", "Potential profit", "ROI", "Unallocated"),
+        for widget, color, label, value in zip(self.metrics, ("#8ac5ff", "#74ddb2", "#c6a4ff", "#edc57e"), ("Recommended", "Potential profit", "ROI", "Unallocated"),
                                         (number(cost), number(profit), roi, number(budget-cost))):
-            widget.setText(f"<small>{label}</small><br><b>{value}</b>")
+            widget.setText(f'<small>{label}</small><br><b style="color:{color}">{value}</b>')
         slow = [i for i in items if i["daysToSell"] is not None and i["daysToSell"] > 30]
         note = self.note.text().split("  ⚠")[0]
         if slow:
@@ -345,8 +463,12 @@ class Window(QWidget):
                     cell.flagged = bool(item["flags"])
                 if not isinstance(v, str):
                     cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                if key in ("profit", "roi"):
-                    cell.setForeground(QColor("#59e4c6"))
+                if v is None or text == "—":
+                    cell.setForeground(QColor("#89909b"))
+                elif key == "warning":
+                    cell.setForeground(QColor("#ffab91"))
+                elif key in accents:
+                    cell.setForeground(QColor(accents[key]))
                 table.setItem(row, col, cell)
         table.setSortingEnabled(True)
         table.resizeColumnsToContents()
@@ -367,6 +489,54 @@ class Window(QWidget):
         self.count.setText(f"{shown} shown · {funded} funded")
 
 
+accents = {
+    "cost": "#8ac5ff", "profit": "#74ddb2", "roi": "#c6a4ff",
+    "bid": "#8ac5ff", "ask": "#edc57e", "rank": "#a2a9b4",
+}
+
+
+def apply_theme(app):
+    app.setStyle("Fusion")
+    palette = app.palette()
+    for role, color in {
+        "Window": "#191a1e", "WindowText": "#e2e3e8", "Base": "#26282e",
+        "Text": "#e2e3e8", "Button": "#41444c", "ButtonText": "#e2e3e8",
+        "Highlight": "#486da0", "HighlightedText": "#ffffff", "Mid": "#747985",
+    }.items():
+        palette.setColor(getattr(QPalette.ColorRole, role), QColor(color))
+    app.setPalette(palette)
+    app.setStyleSheet("""
+        QWidget {background:#191a1e;color:#e2e3e8;font-size:13px}
+        QLabel#title {font-size:16px;font-weight:600}
+        QLabel#note {color:#a9adb8;font-size:12px}
+        QLineEdit,QDoubleSpinBox,QComboBox,QPushButton {
+            background:#26282e;border:1px solid #41444c;border-radius:2px;padding:5px 8px}
+        QLineEdit,QDoubleSpinBox {background:#202126}
+        QPushButton:hover,QPushButton:checked,QComboBox:hover {background:#343740}
+        QPushButton:pressed {background:#414652}
+        QLineEdit:focus,QDoubleSpinBox:focus,QComboBox:focus,QPushButton:focus {border-color:#8ac5ff}
+        QPushButton#primary {background:#94bfff;color:#111a29;border-color:#94bfff;font-weight:bold}
+        QPushButton#primary:hover {background:#b2d2ff}
+        QWidget:disabled {color:#9398a3}
+        QScrollArea {border:0;border-right:1px solid #393b42}
+        QTableWidget {border:0;background:#1c1d22;alternate-background-color:#222329;
+            selection-background-color:#394964;selection-color:white}
+        QTableWidget::item {padding:2px 6px}
+        QHeaderView::section {background:#2c2e35;color:#c9cdd6;border:0;
+            border-bottom:1px solid #484b56;padding:6px;font-weight:600}
+        QHeaderView::section:hover {background:#3a3e48}
+        QScrollBar {background:#191a1e;border:0}
+        QScrollBar:vertical {width:10px}
+        QScrollBar:horizontal {height:10px}
+        QScrollBar::handle {background:#555965;border-radius:3px;min-width:24px;min-height:24px}
+        QScrollBar::handle:hover {background:#808594}
+        QScrollBar::add-line,QScrollBar::sub-line {width:0;height:0}
+        QScrollBar::add-page,QScrollBar::sub-page {background:transparent}
+        QCheckBox::indicator:unchecked {background:#26282e;border:1px solid #858a96;border-radius:2px;width:12px;height:12px}
+        QToolTip {background:#32343b;color:white;border:1px solid #555964;padding:4px}
+    """)
+
+
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setApplicationName("Station Lens")
@@ -375,18 +545,7 @@ if __name__ == "__main__":
     if not lock.tryLock():
         QMessageBox.information(None, "Station Lens", "Station Lens is already running.")
         sys.exit()
-    app.setStyle("Fusion")
-    app.setStyleSheet("""
-        QWidget {background:#0c141f;color:#e2ebf5;font-size:14px}
-        QLabel#title {font-size:21px;font-weight:bold}
-        QLineEdit,QDoubleSpinBox,QComboBox,QPushButton,QHeaderView::section {
-            background:#172638;border:1px solid #30445b;border-radius:5px;padding:7px}
-        QPushButton:hover,QPushButton:checked {border-color:#59e4c6}
-        QPushButton#primary {background:#59e4c6;color:#062722;font-weight:bold}
-        QTableWidget,QScrollArea {border:1px solid #28394c;alternate-background-color:#111e2d;
-            gridline-color:#203043;selection-background-color:#205263}
-        QTableWidget::item {padding:5px}
-    """)
+    apply_theme(app)
     window = Window(sys.argv[1])
     window.show()
     sys.exit(app.exec())
