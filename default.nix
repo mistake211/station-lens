@@ -1,0 +1,29 @@
+{ pkgs ? import <nixpkgs> {} }:
+let
+  files = pkgs.runCommand "station-lens-files" {} ''
+    mkdir -p $out
+    cp ${./app.mjs} $out/app.mjs
+    cp ${./market.mjs} $out/market.mjs
+    cp ${./throttle.mjs} $out/throttle.mjs
+    cp ${./account.mjs} $out/account.mjs
+    cp ${./index.html} $out/index.html
+    cp ${./ui.mjs} $out/ui.mjs
+    cp ${./plan.mjs} $out/plan.mjs
+  '';
+  launcher = pkgs.writeShellApplication {
+    name = "station-lens";
+    runtimeInputs = [ pkgs.nodejs pkgs.xdg-utils ];
+    text = "exec node ${files}/app.mjs";
+  };
+  desktop = pkgs.makeDesktopItem {
+    name = "station-lens";
+    desktopName = "Station Lens";
+    exec = "station-lens";
+    icon = "utilities-system-monitor";
+    categories = [ "Utility" ];
+  };
+in pkgs.symlinkJoin {
+  name = "station-lens";
+  paths = [ launcher desktop ];
+  meta.mainProgram = "station-lens";
+}

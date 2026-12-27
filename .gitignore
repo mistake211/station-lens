@@ -1,0 +1,13 @@
+# Local exports and Nix builds
+/*.html
+!/index.html
+*.epub
+/result*
+node_modules/
+# Local configuration and imported data
+.env*
+*.json
+*.pem
+*.key
+*.tmp
+/history/
