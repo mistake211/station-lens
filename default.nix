@@ -6,13 +6,13 @@ let
     cp ${./market.mjs} $out/market.mjs
     cp ${./throttle.mjs} $out/throttle.mjs
     cp ${./account.mjs} $out/account.mjs
-    cp ${./index.html} $out/index.html
-    cp ${./ui.mjs} $out/ui.mjs
+    cp ${./desktop.py} $out/desktop.py
+    cp ${./worker.mjs} $out/worker.mjs
     cp ${./plan.mjs} $out/plan.mjs
   '';
   launcher = pkgs.writeShellApplication {
     name = "station-lens";
-    runtimeInputs = [ pkgs.nodejs pkgs.xdg-utils ];
+    runtimeInputs = [ pkgs.nodejs pkgs.xdg-utils (pkgs.python3.withPackages (ps: [ ps.pyqt6 ])) ];
     text = "exec node ${files}/app.mjs";
   };
   desktop = pkgs.makeDesktopItem {

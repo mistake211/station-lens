@@ -47,39 +47,31 @@ async function exchange(code,request){
  }
  return {name:claims.name,rates,time:Date.now(),client_id}
 }
-export async function account(req,res,url){
- const post=req.method==='POST'&&req.headers['x-local']==='1'
- res.setHeader('Referrer-Policy','no-referrer')
- res.setHeader('X-Frame-Options','DENY')
- res.setHeader('Content-Type','text/plain; charset=utf-8')
- if(url.pathname==='/pilot'){
-  try{return res.end(await readFile(file))}catch{return res.end('null')}
- }
- if(url.pathname==='/unlink'&&post){
-  pending=null
-  await rm(file,{force:true})
-  return res.end('OK')
- }
- if(url.pathname==='/link'&&post){
-  const client_id=url.searchParams.get('id')
-  if(!/^[a-zA-Z0-9_-]{8,100}$/.test(client_id||''))return res.writeHead(400).end('Enter the public application client ID.')
+export async function pilot(){
+ try{return JSON.parse(await readFile(file,'utf8'))}
+ catch(e){if(e.code!=='ENOENT')throw e;return null}
+}
+export async function unlink(){
+ pending=null
+ await rm(file,{force:true})
+}
+export function authorize(client_id){
+ if(!/^[a-zA-Z0-9_-]{8,100}$/.test(client_id||''))throw Error('Enter the public application client ID.')
   const random=()=>randomBytes(32).toString('base64url')
   const verifier=random(),state=random()
   pending={state,client_id,verifier,expires:Date.now()+600000}
   const params=new URLSearchParams({response_type:'code',client_id,redirect_uri:callback,scope:scopes,state,code_challenge_method:'S256',code_challenge:createHash('sha256').update(verifier).digest('base64url')})
-  return res.end(login+'/v2/oauth/authorize?'+params)
- }
- if(url.pathname==='/callback'){
-  const request=pending
-  if(!request||request.expires<Date.now()||url.searchParams.get('state')!==request.state)return res.writeHead(400).end('Sign-in expired. Start again in Station Lens.')
-  pending=null
-  const code=url.searchParams.get('code')
-  if(!code)return res.writeHead(303,{Location:'/#cancelled'}).end()
-  const pilot=await exchange(code,request)
-  await mkdir(dir,{recursive:true})
-  await writeFile(file+'.tmp',JSON.stringify(pilot),{mode:0o600})
-  await rename(file+'.tmp',file)
-  return res.writeHead(303,{Location:'/'}).end()
- }
- res.writeHead(403).end()
+  return login+'/v2/oauth/authorize?'+params
+}
+export async function complete(url){
+ const request=pending
+ if(!request||request.expires<Date.now()||url.searchParams.get('state')!==request.state)return undefined
+ pending=null
+ const code=url.searchParams.get('code')
+ if(!code)return null
+ const result=await exchange(code,request)
+ await mkdir(dir,{recursive:true})
+ await writeFile(file+'.tmp',JSON.stringify(result),{mode:0o600})
+ await rename(file+'.tmp',file)
+ return result
 }

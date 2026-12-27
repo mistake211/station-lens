@@ -11,3 +11,4 @@ node_modules/
 *.key
 *.tmp
 /history/
+__pycache__/
