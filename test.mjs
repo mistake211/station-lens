@@ -66,8 +66,12 @@ for(let i=0;i<500;i++){
  starts.push(now)
  assert(starts.filter(t=>t>now-60000).length<=95)
 }
-assert.equal(starts[59],8850)
-assert.equal(starts[95],60050)
+assert(starts.slice(1).every((t,i)=>t-starts[i]===633))
+assert.equal(starts[499],315867)
+// A previous process may still have spent the allowance in a burst.
+const legacy=Array.from({length:95},(_,i)=>i*150)
+assert.equal(delay(legacy,14100),45950)
+assert.equal(delay(legacy,60050),0)
 const skills=[{skill_id:16622,active_skill_level:5},{skill_id:3446,active_skill_level:4}]
 const rates=fees(skills,[{from_id:1,standing:5},{from_id:2,standing:-2}],1,2)
 assert.equal(rates.tax,3.375)
@@ -89,3 +93,94 @@ assert.equal(await complete(callback),undefined)
 await unlink()
 assert.equal(await pilot(),null)
 console.log('Mock SSO import, state replay rejection and unlink passed')
+const browse={...opts,useBudget:false,budget:1,cap:0,horizon:0}
+const markets=[b,{...b,bid:1,ask:2},{...b,bid:1e10,ask:2e10}]
+const results=plan(markets,browse)
+assert.equal(results.length,3)
+assert.deepEqual(results,plan(markets,{...browse,budget:1e12,cap:100}))
+assert(results.every(i=>i.cost===null&&i.allocation===null&&Number.isFinite(i.roi)))
+assert.equal(plan(markets,{...browse,volume:101}).length,0)
+assert.equal(plan(markets,{...browse,horizon:1}).length,2)
+console.log('Budget-free ranking and filters passed')
+const risky={...b,risk:16,premium:21,trend:-11,outbidRate:2,recentBids:4,undercuts:2,queue:101,bidDepth:0}
+const [original]=plan([risky],opts)
+assert.equal(original.flagKeys.length,9)
+const thresholds={volatile:16,premium:21,falling:11,outbid:3,busy:5,asks:3,queue:2,orders:1,depth:0,days:.5}
+const [changed]=plan([risky],{...opts,thresholds})
+assert.deepEqual(changed.flagKeys,['days'])
+assert.equal(original.cost,changed.cost)
+console.log('Custom risk thresholds passed')
+
+const {contracts,quantities,liquidation}=await import('./contracts.mjs')
+const stack={type_id:42,quantity:3,is_included:true}
+const bundle=quantities([stack,stack])
+assert.equal(bundle.get(42),6)
+for(const invalid of [{is_included:false},{is_blueprint_copy:true},{runs:-1},{quantity:0}]){
+ assert.equal(quantities([stack,{...stack,...invalid}]),null)
+}
+const bids=[{price:20,volume_remain:4},{price:19,volume_remain:8,min_volume:3},{price:10,volume_remain:5}]
+assert.equal(liquidation(bundle,new Map([[42,bids]])),100)
+assert.equal(liquidation(bundle,new Map([[42,bids.slice(0,2)]])),null)
+const contract={contract_id:7,type:'item_exchange',start_location_id:60003760,price:80,
+ date_expired:new Date(Date.now()+3600000).toISOString(),date_issued:new Date().toISOString()}
+global.fetch=async url=>{
+ const page=Number(new URL(url).searchParams.get('page'))
+ const response=rows=>Response.json(rows,{headers:{'x-pages':'2'}})
+ if(url.includes('public/items/'))return response([stack])
+ if(url.includes('contracts/public/'))return response(page===1?[contract]:[
+  {...contract,contract_id:8,start_location_id:1},{...contract,contract_id:9,type:'auction'}])
+ if(url.includes('order_type=buy'))return response([{...bids[page===1?2:0],order_id:page,type_id:42,is_buy_order:true,location_id:60003760}])
+ if(url.includes('names/'))return response([{id:42,name:'Test mineral'}])
+ throw Error(url)
+}
+const result=await contracts('jita',25,()=>{},new AbortController().signal)
+assert.equal(result.checked,1)
+assert.equal(result.rows[0].gross,100)
+assert.equal(result.rows[0].contents,'6 × Test mineral')
+console.log('Contract bundles, minimum fills, paging and station filters passed')
+
+const nameBatches=[]
+let historyCalls=0
+global.fetch=async (url,opts)=>{
+ const response=body=>Response.json(body,{headers:{'x-pages':'1'}})
+ if(url.includes('names/')){
+  const ids=JSON.parse(opts.body)
+  nameBatches.push(ids.length)
+  return response(ids.map(id=>({id,name:'Market '+id})))
+ }
+ if(url.includes('history/')){
+  historyCalls++
+  return response([])
+ }
+ if(url.includes('orders/')){
+  const orders=Array.from({length:16001},(_,i)=>({location_id:60008494,type_id:i+1,price:10,is_buy_order:i!==0,volume_remain:100}))
+  orders.push({...orders[1],is_buy_order:false,price:15})
+  return response(orders)
+ }
+ throw Error(url)
+}
+const overview=await scan('amarr','overview',()=>{})
+assert.equal(overview.rows.length,16001)
+assert.equal(overview.total,1)
+assert.equal(overview.rows[0][1],null)
+assert.equal(overview.rows[1][4],50)
+assert.equal(overview.rows[2][2],null)
+assert.equal(nameBatches.length,17)
+assert(Math.max(...nameBatches)<=1000)
+assert.equal(historyCalls,0)
+assert.equal((await scan('amarr','all',()=>{})).rows.length,1)
+assert.equal(historyCalls,1)
+assert.equal((await scan('demo',2500,()=>{})).rows.length,12)
+assert.equal((await contracts('demo','all',()=>{})).checked,3)
+console.log('16,001-item overview, batched names and unlimited scan options passed')
+global.fetch=async url=>{
+ const reply=rows=>Response.json(rows,{headers:{'x-pages':'1'}})
+ if(url.includes('public/items/'))return reply([stack])
+ if(url.includes('contracts/public/'))return reply(Array.from({length:501},(_,i)=>({...contract,contract_id:1000+i})))
+ if(url.includes('order_type=buy'))return reply([{...bids[0],order_id:3,type_id:42,is_buy_order:true,location_id:60003760}])
+ if(url.includes('names/'))return reply([{id:42,name:'Test mineral'}])
+ throw Error(url)
+}
+assert.equal((await contracts('jita',500,()=>{})).rows.length,500)
+assert.equal((await contracts('jita','all',()=>{})).rows.length,501)
+console.log('Contract scans beyond 250 passed')

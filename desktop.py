@@ -2,14 +2,27 @@ import json
 import sys
 from datetime import datetime
 from pathlib import Path
-from PyQt6.QtCore import Qt, QProcess, QTimer, QUrl, QSettings, QLockFile, QStandardPaths
+from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QProcess, QTimer, QUrl, QSettings, QLockFile, QStandardPaths
 from PyQt6.QtGui import QColor, QDesktopServices, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QCheckBox, QLineEdit, QDoubleSpinBox, QFormLayout,
-    QTableWidget, QTableWidgetItem, QAbstractItemView, QMessageBox, QScrollArea,
-    QDialog, QDialogButtonBox, QGridLayout
+    QTableView, QTableWidget, QTableWidgetItem, QAbstractItemView, QMessageBox, QScrollArea,
+    QDialog, QDialogButtonBox, QGridLayout, QTabWidget, QPlainTextEdit
 )
+
+risk_rules = {
+    "volatile": ("Volatile", "30-day variation > %", 15),
+    "premium": ("High ask", "Ask above 7-day average > %", 20),
+    "falling": ("Falling", "Weekly price decline > %", 10),
+    "outbid": ("Frequent outbids", "Outbids per hour ≥", 2),
+    "busy": ("Busy bids", "Recent bids in one hour ≥", 4),
+    "asks": ("Falling asks", "Ask drops per hour ≥", 2),
+    "queue": ("Large queue", "Queue > daily volume ×", 1),
+    "orders": ("Few orders", "Orders on either side <", 5),
+    "depth": ("Thin depth", "Depth < daily share in units ×", 1),
+    "days": ("Slow sales", "Estimated days to sell >", 30),
+}
 
 fields = {
     "pressure": [
@@ -102,6 +115,295 @@ class Cell(QTableWidgetItem):
         return a < b
 
 
+class BookModel(QAbstractTableModel):
+    headers = ("Item", "Bid", "Ask", "Spread", "Spread %", "Units at bid",
+               "Units at ask", "Buy orders", "Sell orders", "Type ID")
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.source = self.rows = []
+        self.column = 0
+        self.order = Qt.SortOrder.AscendingOrder
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.headers)
+
+    def headerData(self, section, orientation, role):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.headers[section]
+
+    def data(self, index, role):
+        if not index.isValid():
+            return None
+        col = index.column()
+        value = self.rows[index.row()][col]
+        if role == Qt.ItemDataRole.DisplayRole:
+            if value is None:
+                return "—"
+            return str(value) if col in (0, 9) else number(value) + ("%" if col == 4 else "")
+        if role == Qt.ItemDataRole.TextAlignmentRole and col:
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if value is None:
+                return QColor("#89909b")
+            if col in (1, 2):
+                return QColor("#8ac5ff" if col == 1 else "#edc57e")
+            if col in (3, 4):
+                return QColor("#74ddb2" if value > 0 else "#ffab91")
+
+    def sort(self, column, order):
+        self.column, self.order = column, order
+        self.beginResetModel()
+        present = [r for r in self.rows if r[column] is not None]
+        present.sort(key=lambda r: r[column] if column else r[0].casefold(),
+                     reverse=order == Qt.SortOrder.DescendingOrder)
+        self.rows = present + [r for r in self.rows if r[column] is None]
+        self.endResetModel()
+
+    def filter(self, query, mode):
+        query = query.strip().casefold()
+        self.rows = [r for r in self.source
+                     if (query in r[0].casefold() or query in str(r[9]))
+                     and (mode == 0 or (mode == 1 and (r[3] or 0) > 0)
+                          or (mode == 2 and r[2] is None) or (mode == 3 and r[1] is None))]
+        self.sort(self.column, self.order)
+
+
+class OverviewTab(QWidget):
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 10)
+        bar = QHBoxLayout()
+        layout.addLayout(bar)
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("Search all listed items by name or type ID")
+        self.mode = QComboBox()
+        self.mode.addItems(["All listings", "Positive spread", "Buy orders only", "Sell orders only"])
+        self.hub = QComboBox()
+        self.hub.addItems("Jita Amarr Dodixie Hek Rens Demo".split())
+        self.hub.setCurrentText(owner.hub.currentText())
+        self.hub.currentTextChanged.connect(owner.hub.setCurrentText)
+        owner.hub.currentTextChanged.connect(self.hub.setCurrentText)
+        self.refresh = QPushButton("Refresh order book")
+        self.refresh.setObjectName("primary")
+        self.refresh.clicked.connect(self.request)
+        for widget in (self.query, self.mode, self.hub, self.refresh):
+            bar.addWidget(widget)
+        self.summary = QLabel("Refresh the order book or start a Station Trading scan to see all listings.")
+        layout.addWidget(self.summary)
+        self.progress = QLabel()
+        self.progress.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.progress)
+        self.model = BookModel(self)
+        table = QTableView()
+        table.setModel(self.model)
+        table.setSortingEnabled(True)
+        table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(27)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setColumnWidth(0, 310)
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table, 1)
+        layout.addWidget(QLabel("Spread % = (ask − bid) / bid, before fees. This view ignores the trading budget, risk and history filters."))
+        self.query.textChanged.connect(self.filter)
+        self.mode.currentIndexChanged.connect(self.filter)
+
+    def request(self):
+        if self.owner.busy:
+            self.owner.toggle_scan()
+        else:
+            self.owner.start(overview=True)
+
+    def load(self, book):
+        self.model.source = book["rows"]
+        stamp = datetime.fromtimestamp(book["observed"] / 1000)
+        self.label = (f"{book['hub'].title()} · {stamp:%b %d, %H:%M} · {len(book['rows']):,} listed items"
+                      f" · {book['total']:,} positive spreads")
+        self.filter()
+
+    def filter(self):
+        if hasattr(self, "label"):
+            self.model.filter(self.query.text(), self.mode.currentIndex())
+            self.summary.setText(f"{self.label} · {self.model.rowCount():,} shown")
+
+
+class ContractTab(QWidget):
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.busy = False
+        self.snapshot = None
+        prefs = owner.settings
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(12)
+        bar = QHBoxLayout()
+        layout.addLayout(bar)
+        title = QLabel("Contract arbitrage")
+        title.setObjectName("title")
+        bar.addWidget(title)
+        bar.addStretch()
+        self.hub = QComboBox()
+        self.hub.addItems("Jita Amarr Dodixie Hek Rens Demo".split())
+        self.hub.setCurrentText(prefs.value("contracts/hub", owner.hub.currentText()))
+        self.limit = QComboBox()
+        for n in (25, 60, 120, 250, 500, 1000, 2500):
+            self.limit.addItem(f"Newest {n}", n)
+        self.limit.addItem("All eligible", "all")
+        saved = prefs.value("contracts/limit", "Newest 500")
+        if saved in ("Newest 60", "Newest 250") and not prefs.contains("coverageVersion"):
+            saved = "Newest 500"
+        self.limit.setCurrentText(saved)
+        self.scan = QPushButton("Scan contracts")
+        self.scan.setObjectName("primary")
+        self.scan.clicked.connect(self.toggle)
+        for widget in (self.hub, self.limit, self.scan):
+            bar.addWidget(widget)
+        summary = QLabel("Public item exchanges at the selected station • Sell the full bundle to local buy orders")
+        layout.addWidget(summary)
+        filters = QHBoxLayout()
+        layout.addLayout(filters)
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("Search contents or contract ID")
+        self.query.setClearButtonEnabled(True)
+        self.tax = QDoubleSpinBox()
+        self.tax.setDecimals(4)
+        self.tax.setRange(0, 100)
+        self.tax.setValue(prefs.value("contracts/tax", owner.inputs["tax"].value(), type=float))
+        self.profitable = QCheckBox("Profitable only")
+        self.profitable.setChecked(prefs.value("contracts/profitable", True, type=bool))
+        self.copy = QPushButton("Copy contract ID")
+        self.copy.setEnabled(False)
+        self.copy.clicked.connect(self.copy_id)
+        for widget in (self.query, QLabel("Sales tax %"), self.tax, self.profitable, self.copy):
+            filters.addWidget(widget)
+        self.status = QLabel("Choose a station and scan, or select Demo to try fictional contracts.")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.summary = QLabel()
+        self.summary.hide()
+        layout.addWidget(self.summary)
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["Contents", "Price · ISK", "Gross bids", "Net profit", "ROI", "Expires · local", "Contract ID"])
+        self.table.verticalHeader().hide()
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSortingEnabled(True)
+        self.table.sortItems(3, Qt.SortOrder.DescendingOrder)
+        self.table.setColumnWidth(0, 330)
+        self.table.horizontalHeader().setDefaultSectionSize(125)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+        self.details = QPlainTextEdit("Select a row to inspect its contents.")
+        self.details.setReadOnly(True)
+        self.details.setFrameShape(QPlainTextEdit.Shape.NoFrame)
+        self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.details.setFixedHeight(64)
+        layout.addWidget(self.details)
+        note = QLabel("Each row uses the same order snapshot independently. Orders may change or overlap. Verify the items, condition, price and remaining bids in EVE before accepting.")
+        note.setObjectName("note")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.table.itemSelectionChanged.connect(self.selection)
+        self.query.textChanged.connect(self.render)
+        self.tax.valueChanged.connect(self.render)
+        self.profitable.toggled.connect(self.render)
+
+    def save(self):
+        prefs = self.owner.settings
+        prefs.setValue("contracts/hub", self.hub.currentText())
+        prefs.setValue("contracts/limit", self.limit.currentText())
+        prefs.setValue("contracts/tax", self.tax.value())
+        prefs.setValue("contracts/profitable", self.profitable.isChecked())
+
+    def toggle(self):
+        if self.busy:
+            self.owner.send("cancelContracts")
+            return
+        self.busy = True
+        self.scan.setText("Cancel")
+        self.hub.setEnabled(False)
+        self.limit.setEnabled(False)
+        self.status.setText("Requesting contracts…")
+        self.owner.send("contracts", hub=self.hub.currentText().lower(), limit=self.limit.currentData())
+
+    def receive(self, msg):
+        if "contractStatus" in msg:
+            self.status.setText(msg["contractStatus"])
+        if "contracts" in msg:
+            self.snapshot = data = msg["contracts"]
+            hub = "Demo · Fictional contracts" if data["hub"] == "demo" else data["hub"].title()
+            self.stamp = f"{hub} · {datetime.now():%H:%M:%S} · Checked {data['checked']} of {data['total']} listings · {len(data['rows'])} fully priced"
+            self.status.setText("Scan complete." if not data["unavailable"] else f"{data['unavailable']} listings were unavailable.")
+            self.render()
+        if msg.get("contractDone"):
+            self.busy = False
+            self.scan.setText("Scan contracts")
+            self.hub.setEnabled(True)
+            self.limit.setEnabled(True)
+
+    def render(self):
+        if not self.snapshot:
+            return
+        table = self.table
+        table.setSortingEnabled(False)
+        table.setRowCount(0)
+        query = self.query.text().strip().casefold()
+        for entry in self.snapshot["rows"]:
+            profit = entry["gross"] * (1 - self.tax.value()/100) - entry["price"]
+            if self.profitable.isChecked() and profit <= 0:
+                continue
+            if query not in entry["contents"].casefold() and query not in str(entry["id"]):
+                continue
+            expiry = datetime.fromisoformat(entry["expires"]).astimezone()
+            row = table.rowCount()
+            table.insertRow(row)
+            values = (entry["contents"], entry["price"], entry["gross"], profit,
+                      100 * profit / entry["price"], expiry.timestamp(), entry["id"])
+            for col, value in enumerate(values):
+                if col == 5:
+                    text = expiry.strftime("%b %d, %H:%M")
+                elif col in (0, 6):
+                    text = str(value)
+                else:
+                    text = number(value) + ("%" if col == 4 else "")
+                cell = Cell(text)
+                cell.value = value
+                if col:
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                else:
+                    cell.setToolTip(text)
+                if col in (3, 4):
+                    cell.setForeground(QColor("#74ddb2" if profit > 0 else "#ffab91"))
+                table.setItem(row, col, cell)
+        table.setSortingEnabled(True)
+        self.summary.setText(f"{self.stamp} · {table.rowCount()} shown")
+        self.summary.show()
+        self.selection()
+
+    def selection(self):
+        rows = self.table.selectionModel().selectedRows()
+        self.copy.setEnabled(bool(rows))
+        self.details.setPlainText(self.table.item(rows[0].row(), 0).text() if rows else "Select a row to inspect its contents.")
+
+    def copy_id(self):
+        rows = self.table.selectionModel().selectedRows()
+        if rows:
+            QApplication.clipboard().setText(self.table.item(rows[0].row(), 6).text())
+
+
 class Window(QWidget):
     def __init__(self, node):
         super().__init__()
@@ -109,7 +411,13 @@ class Window(QWidget):
         self.resize(1250, 780)
         self.busy = False
         self.data = self.pilot = None
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+        trading = QWidget()
+        self.tabs.addTab(trading, "Station Trading")
+        root = QVBoxLayout(trading)
         root.setContentsMargins(14, 12, 14, 10)
         root.setSpacing(9)
 
@@ -125,9 +433,11 @@ class Window(QWidget):
         self.hub = QComboBox()
         self.hub.addItems("Jita Amarr Dodixie Hek Rens Demo".split())
         self.limit = QComboBox()
-        for n in (25, 60, 120, 250):
+        for n in (25, 60, 120, 250, 500, 1000, 2500):
             self.limit.addItem(f"{n} items", n)
-        self.limit.setCurrentIndex(1)
+        self.limit.addItem("All spreads", "all")
+        self.limit.setCurrentIndex(4)
+        self.limit.setToolTip("Detailed histories for positive spreads. About 11 minutes per 1,000 uncached items. Market Overview shows all listings first.")
         self.monitor = QCheckBox("Monitor every 6 min")
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.start)
@@ -183,7 +493,10 @@ class Window(QWidget):
         self.metrics = [QLabel("—") for _ in range(4)]
         for metric in self.metrics:
             metric.setMinimumWidth(145)
-        row(QLabel("Budget · ISK"), budget, None, *self.metrics)
+        self.use_budget = QCheckBox("Use budget · ISK")
+        self.use_budget.setChecked(True)
+        self.browse_note = QLabel("Budget off · Returns assume percentage fees unless Max days limits the batch.")
+        row(self.use_budget, budget, None, self.browse_note, *self.metrics)
         body = QHBoxLayout()
         root.addLayout(body, 1)
         sidebar = QScrollArea()
@@ -195,6 +508,9 @@ class Window(QWidget):
         for key, (label, default) in fields.items():
             maximum = 1e12 if key in ("volume", "roi", "horizon", "minOrders", "pressure") else 100
             form.addRow(label, spin(key, default, maximum))
+        risk_button = QPushButton("Risk filters…")
+        risk_button.clicked.connect(self.choose_risks)
+        form.insertRow(0, risk_button)
         sidebar.setWidget(container)
         body.addWidget(sidebar)
         right = QVBoxLayout()
@@ -210,7 +526,7 @@ class Window(QWidget):
         self.funded.toggled.connect(self.filter)
         self.show_flagged = QCheckBox("Show flagged items")
         self.show_flagged.setChecked(True)
-        self.show_flagged.setToolTip("Hide or show items with risk flags without changing the plan.")
+        self.show_flagged.setToolTip("Uncheck to hide items matching any exclusion selected in Risk filters.")
         self.show_flagged.toggled.connect(self.filter)
         best = QPushButton("Best first")
         best.clicked.connect(self.rank)
@@ -238,6 +554,13 @@ class Window(QWidget):
         self.note.setObjectName("note")
         root.addWidget(self.note)
         self.restore_preferences()
+        self.contracts = ContractTab(self)
+        self.tabs.addTab(self.contracts, "Contract Arbitrage")
+        self.overview = OverviewTab(self)
+        self.tabs.addTab(self.overview, "Market Overview")
+        self.tabs.setCurrentIndex(self.settings.value("activeTab", 0, type=int))
+        self.budget_mode(self.use_budget.isChecked())
+        self.use_budget.toggled.connect(self.budget_mode)
         self.worker = QProcess(self)
         self.worker.readyReadStandardOutput.connect(self.receive)
         self.worker.errorOccurred.connect(lambda: self.set_status(self.worker.errorString()))
@@ -249,8 +572,16 @@ class Window(QWidget):
         if prefs.contains("geometry"):
             self.restoreGeometry(prefs.value("geometry"))
         self.hub.setCurrentText(prefs.value("hub", self.hub.currentText()))
-        self.limit.setCurrentText(prefs.value("limit", self.limit.currentText()))
+        saved_limit = prefs.value("limit", "500 items")
+        if saved_limit == "250 items" and not prefs.contains("coverageVersion"):
+            saved_limit = "500 items"
+        if saved_limit != "60 items" or prefs.contains("risk/version"):
+            self.limit.setCurrentText(saved_limit)
+        self.thresholds = {key: prefs.value("risk/" + key, rule[2], type=float)
+                           for key, rule in risk_rules.items()}
+        self.exclusions = set(prefs.value("risk/exclusions", list(risk_rules), type=list))
         self.search.setText(prefs.value("search", "", type=str))
+        self.use_budget.setChecked(prefs.value("useBudget", True, type=bool))
         self.funded.setChecked(prefs.value("funded", False, type=bool))
         self.show_flagged.setChecked(prefs.value("showFlagged", True, type=bool))
         self.account.setChecked(prefs.value("accountExpanded", False, type=bool))
@@ -276,9 +607,12 @@ class Window(QWidget):
         prefs = self.settings
         prefs.setValue("geometry", self.saveGeometry())
         prefs.setValue("hub", self.hub.currentText())
+        prefs.setValue("risk/version", 1)
+        prefs.setValue("coverageVersion", 1)
         prefs.setValue("limit", self.limit.currentText())
         prefs.setValue("monitor", self.monitor.isChecked())
         prefs.setValue("search", self.search.text())
+        prefs.setValue("useBudget", self.use_budget.isChecked())
         prefs.setValue("funded", self.funded.isChecked())
         prefs.setValue("showFlagged", self.show_flagged.isChecked())
         prefs.setValue("accountExpanded", self.account.isChecked())
@@ -296,6 +630,50 @@ class Window(QWidget):
     def apply_columns(self, hidden):
         for index, key in enumerate(columns):
             self.table.setColumnHidden(index, key != "name" and key in hidden)
+
+    def choose_risks(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Risk filters")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Uncheck Show flagged items to hide rows matching any selected rule."))
+        layout.addWidget(QLabel("All triggered warnings stay in the Risk flags column."))
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        for col, label in enumerate(("Exclude", "Flag when", "Threshold")):
+            grid.addWidget(QLabel(f"<b>{label}</b>"), 0, col)
+        controls = {}
+        for row, (key, (name, label, default)) in enumerate(risk_rules.items(), 1):
+            check = QCheckBox(name)
+            check.setChecked(key in self.exclusions)
+            value = QDoubleSpinBox()
+            value.setDecimals(0 if key in ("busy", "orders") else 2)
+            value.setRange(0, 1000000)
+            value.setValue(self.thresholds[key])
+            controls[key] = (check, value)
+            grid.addWidget(check, row, 0)
+            grid.addWidget(QLabel(label), row, 1)
+            grid.addWidget(value, row, 2)
+
+        def reset():
+            for key, (check, value) in controls.items():
+                check.setChecked(True)
+                value.setValue(risk_rules[key][2])
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton("Restore defaults", QDialogButtonBox.ButtonRole.ResetRole).clicked.connect(reset)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.exclusions = [key for key, (check, _) in controls.items() if check.isChecked()]
+            self.settings.setValue("risk/exclusions", self.exclusions)
+            self.exclusions = set(self.exclusions)
+            for key, (_, value) in controls.items():
+                self.thresholds[key] = value.value()
+                self.settings.setValue("risk/" + key, value.value())
+            self.settings.sync()
+            self.calculate()
 
     def choose_columns(self):
         dialog = QDialog(self)
@@ -338,10 +716,14 @@ class Window(QWidget):
 
     def stopped(self):
         self.scan.setEnabled(False)
+        self.overview.refresh.setEnabled(False)
+        self.contracts.scan.setEnabled(False)
         self.timer.stop()
         self.set_status("Scanner stopped. " + bytes(self.worker.readAllStandardError()).decode()[:300])
 
     def closeEvent(self, event):
+        self.contracts.save()
+        self.settings.setValue("activeTab", self.tabs.currentIndex())
         self.save_preferences()
         self.timer.stop()
         self.worker.closeWriteChannel()
@@ -353,9 +735,20 @@ class Window(QWidget):
     def send(self, action, **params):
         self.worker.write((json.dumps(dict(action=action, **params)) + "\n").encode())
 
+    def budget_mode(self, enabled):
+        for widget in (self.inputs["budget"], self.inputs["cap"], self.funded):
+            widget.setEnabled(enabled)
+        for metric in self.metrics:
+            metric.setVisible(enabled)
+        self.browse_note.setVisible(not enabled)
+        self.debounce.start(0)
+
     def calculate(self):
         if self.data:
-            self.send("plan", options={k: w.value() for k, w in self.inputs.items()})
+            options = {k: w.value() for k, w in self.inputs.items()}
+            options["thresholds"] = self.thresholds
+            options["useBudget"] = self.use_budget.isChecked()
+            self.send("plan", options=options)
 
     def monitoring(self, on):
         if on:
@@ -371,23 +764,30 @@ class Window(QWidget):
         else:
             self.start()
 
-    def start(self):
+    def start(self, overview=False):
         if self.busy:
             return
         self.set_busy(True)
         self.set_status("Requesting market orders…")
-        self.send("scan", hub=self.hub.currentText().lower(), limit=self.limit.currentData())
+        self.overview.progress.setText("Requesting market orders…")
+        self.send("scan", hub=self.hub.currentText().lower(), limit="overview" if overview else self.limit.currentData())
 
     def set_busy(self, busy):
         self.busy = busy
         self.scan.setText("Cancel" if busy else "Scan market")
+        self.overview.hub.setDisabled(busy)
+        self.overview.refresh.setText("Cancel scan" if busy else "Refresh order book")
         self.hub.setDisabled(busy)
         self.limit.setDisabled(busy)
 
     def receive(self):
         while self.worker.canReadLine():
             msg = json.loads(bytes(self.worker.readLine()))
+            self.contracts.receive(msg)
+            if "overview" in msg:
+                self.overview.load(msg["overview"])
             if "status" in msg:
+                self.overview.progress.setText(msg["status"])
                 self.set_status(msg["status"])
             if "url" in msg:
                 if not QDesktopServices.openUrl(QUrl(msg["url"])):
@@ -435,16 +835,16 @@ class Window(QWidget):
         self.table.sortItems(0, Qt.SortOrder.AscendingOrder)
 
     def populate(self, items, budget):
-        cost = sum(i["cost"] for i in items)
-        profit = sum(i["profit"] for i in items)
+        cost = sum(i["cost"] or 0 for i in items)
+        profit = sum(i["profit"] or 0 for i in items)
         roi = number(100 * profit / cost) + "%" if cost else "—"
         for widget, color, label, value in zip(self.metrics, ("#8ac5ff", "#74ddb2", "#c6a4ff", "#edc57e"), ("Recommended", "Potential profit", "ROI", "Unallocated"),
                                         (number(cost), number(profit), roi, number(budget-cost))):
             widget.setText(f'<small>{label}</small><br><b style="color:{color}">{value}</b>')
-        slow = [i for i in items if i["daysToSell"] is not None and i["daysToSell"] > 30]
+        slow = [i for i in items if "days" in i["flagKeys"]]
         note = self.note.text().split("  ⚠")[0]
         if slow:
-            note += f"  ⚠ {number(sum(i['cost'] for i in slow))} ISK may take over 30 days to sell."
+            note += f"  ⚠ {number(sum(i['cost'] for i in slow))} ISK may take over {self.thresholds['days']:g} days to sell."
         self.note.setText(note)
         table = self.table
         table.setSortingEnabled(False)
@@ -460,7 +860,7 @@ class Window(QWidget):
                 cell = Cell(text)
                 cell.value = v
                 if key == "name":
-                    cell.flagged = bool(item["flags"])
+                    cell.flagged = not self.exclusions.isdisjoint(item["flagKeys"])
                 if not isinstance(v, str):
                     cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if v is None or text == "—":
@@ -482,11 +882,11 @@ class Window(QWidget):
             funded += bool(qty)
             name = self.table.item(row, 1)
             visible = (query in name.text().casefold()
-                       and (qty or not self.funded.isChecked())
+                       and (not self.use_budget.isChecked() or qty or not self.funded.isChecked())
                        and (self.show_flagged.isChecked() or not name.flagged))
             self.table.setRowHidden(row, not visible)
             shown += bool(visible)
-        self.count.setText(f"{shown} shown · {funded} funded")
+        self.count.setText(f"{shown} shown" + (f" · {funded} funded" if self.use_budget.isChecked() else ""))
 
 
 accents = {
@@ -507,6 +907,9 @@ def apply_theme(app):
     app.setPalette(palette)
     app.setStyleSheet("""
         QWidget {background:#191a1e;color:#e2e3e8;font-size:13px}
+        QTabWidget::pane {border:0;border-top:1px solid #393b42}
+        QTabBar::tab {padding:9px 18px;color:#b7bdc9;border-bottom:2px solid transparent}
+        QTabBar::tab:selected {color:#92c8ff;background:#222329;border-bottom-color:#92c8ff}
         QLabel#title {font-size:16px;font-weight:600}
         QLabel#note {color:#a9adb8;font-size:12px}
         QLineEdit,QDoubleSpinBox,QComboBox,QPushButton {
@@ -519,9 +922,9 @@ def apply_theme(app):
         QPushButton#primary:hover {background:#b2d2ff}
         QWidget:disabled {color:#9398a3}
         QScrollArea {border:0;border-right:1px solid #393b42}
-        QTableWidget {border:0;background:#1c1d22;alternate-background-color:#222329;
+        QTableView {border:0;background:#1c1d22;alternate-background-color:#222329;
             selection-background-color:#394964;selection-color:white}
-        QTableWidget::item {padding:2px 6px}
+        QTableView::item {padding:2px 6px}
         QHeaderView::section {background:#2c2e35;color:#c9cdd6;border:0;
             border-bottom:1px solid #484b56;padding:6px;font-weight:600}
         QHeaderView::section:hover {background:#3a3e48}

@@ -1,3 +1,4 @@
+import {contracts} from "./contracts.mjs"
 import {pilot,unlink,authorize,complete} from "./account.mjs"
 import {createInterface} from "node:readline"
 import {plan} from "./plan.mjs"
@@ -47,8 +48,25 @@ function login(id){
 async function run({hub,limit}){
  if(controller)return
  controller=new AbortController()
+ const {signal}=controller
+ let progress='Loading market orders',updated=Date.now(),until=0,reason=''
+ const heartbeat=setInterval(()=>{
+  const now=Date.now()
+  if(signal.aborted||now-updated<2000)return
+  const wait=until>now?reason+' · resuming in '+Math.ceil((until-now)/1000)+'s':
+   'Waiting for EVE data · '+Math.floor((now-updated)/1000)+'s since last update'
+  send({status:progress+' · '+wait})
+ },1000)
  try{
-  const data=await scan(hub,limit,(...msg)=>send({status:msg.join(' ')}),controller.signal)
+  const data=await scan(hub,limit,(...msg)=>{
+   progress=msg.join(' ')
+   updated=Date.now()
+   if(!signal.aborted)send({status:progress})
+  },signal,overview=>send({overview}),(deadline,label)=>{
+   if(deadline>until){until=deadline;reason=label}
+  })
+  clearInterval(heartbeat)
+  if(limit==='overview')return send({status:''})
   controller.signal.throwIfAborted()
   if(data.hub!=='demo'){
    await mkdir(dir,{recursive:true})
@@ -64,7 +82,19 @@ async function run({hub,limit}){
   snapshot=data
   send({data,status:''})
  }catch(e){send({status:controller.signal.aborted?'Scan cancelled.':e.message})}
- finally{controller=null;send({done:true})}
+ finally{clearInterval(heartbeat);controller.abort();controller=null;send({done:true})}
+}
+let contractScan
+async function scanContracts({hub,limit}){
+ if(contractScan)return
+ contractScan=new AbortController()
+ const {signal}=contractScan
+ try{
+  const result=await contracts(hub,limit,status=>{if(!signal.aborted)send({contractStatus:status})},signal)
+  signal.throwIfAborted()
+  send({contracts:result})
+ }catch(e){send({contractStatus:signal.aborted?"Contract scan cancelled.":e.message})}
+ finally{contractScan.abort();contractScan=null;send({contractDone:true})}
 }
 const input=createInterface({input:process.stdin})
 input.on('close',()=>process.exit())
@@ -72,6 +102,8 @@ input.on('line',async line=>{
  try{
   const msg=JSON.parse(line)
   switch(msg.action){
+   case 'contracts':return scanContracts(msg)
+   case 'cancelContracts':return contractScan?.abort()
    case 'scan':return run(msg)
    case 'cancel':return controller?.abort()
    case 'plan':return send({items:plan(snapshot?.rows||[],msg.options),budget:msg.options.budget})

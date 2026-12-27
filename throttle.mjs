@@ -3,12 +3,16 @@ import {join} from 'node:path'
 import {homedir} from 'node:os'
 import {setTimeout as sleep} from 'node:timers/promises'
 export const dir=join(process.env.XDG_STATE_HOME||join(homedir(),'.local/state'),'station-lens')
+// Even spacing prevents a burst from exhausting the entire rolling window.
+// Retain the window check for timestamps written by earlier versions.
+const windowMs=60050, allowance=95
+const intervalMs=Math.ceil(windowMs/allowance)
 export function delay(times,now){
- while(times.length&&times[0]<=now-60050)times.shift()
- return Math.max(0,(times.at(-1)??-Infinity)+150-now,times.length>=95?times[0]+60050-now:0)
+ while(times.length&&times[0]<=now-windowMs)times.shift()
+ return Math.max(0,(times.at(-1)??-Infinity)+intervalMs-now,times.length>=allowance?times[0]+windowMs-now:0)
 }
 // Share the rolling window across local CLI scans, desktop sessions and restarts.
-export async function historySlot(signal){
+export async function historySlot(signal,onWait){
  mkdirSync(dir,{recursive:true})
  const file=join(dir,'history-times.json'),lock=file+'.lock'
  const start=Date.now()
@@ -32,6 +36,7 @@ export async function historySlot(signal){
     return
    }
   }finally{rmdirSync(lock)}
+  if(wait>1000)onWait?.(Date.now()+wait,"History request limit")
   await sleep(wait,undefined,{signal})
  }
 }
