@@ -1,4 +1,6 @@
 import json
+import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -8,7 +10,7 @@ from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QCheckBox, QLineEdit, QDoubleSpinBox, QFormLayout,
     QTableView, QTableWidget, QTableWidgetItem, QAbstractItemView, QMessageBox, QScrollArea,
-    QDialog, QDialogButtonBox, QGridLayout, QTabWidget, QPlainTextEdit
+    QDialog, QDialogButtonBox, QGridLayout, QTabWidget
 )
 
 risk_rules = {
@@ -235,173 +237,124 @@ class OverviewTab(QWidget):
             self.summary.setText(f"{self.label} · {self.model.rowCount():,} shown")
 
 
-class ContractTab(QWidget):
+class OrdersTab(QWidget):
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
-        self.busy = False
-        self.snapshot = None
-        prefs = owner.settings
+        self.rows = []
+        self.connected = False
+        self.pilot_name = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 10)
-        layout.setSpacing(12)
         bar = QHBoxLayout()
         layout.addLayout(bar)
-        title = QLabel("Contract arbitrage")
-        title.setObjectName("title")
-        bar.addWidget(title)
-        bar.addStretch()
-        self.hub = QComboBox()
-        self.hub.addItems("Jita Amarr Dodixie Hek Rens Demo".split())
-        self.hub.setCurrentText(prefs.value("contracts/hub", owner.hub.currentText()))
-        self.limit = QComboBox()
-        for n in (25, 60, 120, 250, 500, 1000, 2500):
-            self.limit.addItem(f"Newest {n}", n)
-        self.limit.addItem("All eligible", "all")
-        saved = prefs.value("contracts/limit", "Newest 500")
-        if saved in ("Newest 60", "Newest 250") and not prefs.contains("coverageVersion"):
-            saved = "Newest 500"
-        self.limit.setCurrentText(saved)
-        self.scan = QPushButton("Scan contracts")
-        self.scan.setObjectName("primary")
-        self.scan.clicked.connect(self.toggle)
-        for widget in (self.hub, self.limit, self.scan):
+        self.title = QLabel("My orders")
+        self.title.setObjectName("title")
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.side = QComboBox()
+        self.side.addItems(["All orders", "Buy", "Sell"])
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("Search items, locations or order IDs")
+        self.login = QPushButton("Log in with EVE Online")
+        self.login.clicked.connect(owner.sign_in)
+        self.login.setEnabled(False)
+        self.refresh = QPushButton("Refresh orders")
+        self.refresh.setObjectName("primary")
+        self.refresh.clicked.connect(self.request)
+        self.refresh.setEnabled(False)
+        for widget in (self.title, self.side, self.search, self.login, self.refresh):
             bar.addWidget(widget)
-        summary = QLabel("Public item exchanges at the selected station • Sell the full bundle to local buy orders")
-        layout.addWidget(summary)
-        filters = QHBoxLayout()
-        layout.addLayout(filters)
-        self.query = QLineEdit()
-        self.query.setPlaceholderText("Search contents or contract ID")
-        self.query.setClearButtonEnabled(True)
-        self.tax = QDoubleSpinBox()
-        self.tax.setDecimals(4)
-        self.tax.setRange(0, 100)
-        self.tax.setValue(prefs.value("contracts/tax", owner.inputs["tax"].value(), type=float))
-        self.profitable = QCheckBox("Profitable only")
-        self.profitable.setChecked(prefs.value("contracts/profitable", True, type=bool))
-        self.copy = QPushButton("Copy contract ID")
-        self.copy.setEnabled(False)
-        self.copy.clicked.connect(self.copy_id)
-        for widget in (self.query, QLabel("Sales tax %"), self.tax, self.profitable, self.copy):
-            filters.addWidget(widget)
-        self.status = QLabel("Choose a station and scan, or select Demo to try fictional contracts.")
+        self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.summary = QLabel()
-        self.summary.hide()
         layout.addWidget(self.summary)
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["Contents", "Price · ISK", "Gross bids", "Net profit", "ROI", "Expires · local", "Contract ID"])
+        headers = ["Side", "Item", "Price · ISK", "Remaining", "Original", "Value left · ISK",
+                   "Location", "Expires · local", "Range", "Account", "Order ID"]
+        self.table = QTableWidget(0, len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
         self.table.verticalHeader().hide()
-        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setSortingEnabled(True)
-        self.table.sortItems(3, Qt.SortOrder.DescendingOrder)
-        self.table.setColumnWidth(0, 330)
-        self.table.horizontalHeader().setDefaultSectionSize(125)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.sortItems(5, Qt.SortOrder.DescendingOrder)
         layout.addWidget(self.table, 1)
-        self.details = QPlainTextEdit("Select a row to inspect its contents.")
-        self.details.setReadOnly(True)
-        self.details.setFrameShape(QPlainTextEdit.Shape.NoFrame)
-        self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.details.setFixedHeight(64)
-        layout.addWidget(self.details)
-        note = QLabel("Each row uses the same order snapshot independently. Orders may change or overlap. Verify the items, condition, price and remaining bids in EVE before accepting.")
+        note = QLabel("All locations · Remaining value is price × units left, before fees. EVE may cache recent changes.")
         note.setObjectName("note")
-        note.setWordWrap(True)
         layout.addWidget(note)
-        self.table.itemSelectionChanged.connect(self.selection)
-        self.query.textChanged.connect(self.render)
-        self.tax.valueChanged.connect(self.render)
-        self.profitable.toggled.connect(self.render)
+        self.side.currentIndexChanged.connect(self.render)
+        self.search.textChanged.connect(self.render)
 
-    def save(self):
-        prefs = self.owner.settings
-        prefs.setValue("contracts/hub", self.hub.currentText())
-        prefs.setValue("contracts/limit", self.limit.currentText())
-        prefs.setValue("contracts/tax", self.tax.value())
-        prefs.setValue("contracts/profitable", self.profitable.isChecked())
+    def reset(self, pilot, connected):
+        self.connected = connected
+        self.pilot_name = pilot["name"] if pilot else ""
+        self.title.setText(self.pilot_name or "My orders")
+        self.rows = []
+        self.search.clear()
+        self.side.setCurrentIndex(0)
+        self.render()
+        self.summary.clear()
+        self.login.setEnabled(True)
+        self.login.setText("Switch character" if connected else "Log in with EVE Online")
+        self.refresh.setEnabled(False)
+        self.status.setText("Loading active orders…" if connected else
+                            "Log in to read active orders. ESI setup must include esi-markets.read_character_orders.v1.")
 
-    def toggle(self):
-        if self.busy:
-            self.owner.send("cancelContracts")
-            return
-        self.busy = True
-        self.scan.setText("Cancel")
-        self.hub.setEnabled(False)
-        self.limit.setEnabled(False)
-        self.status.setText("Requesting contracts…")
-        self.owner.send("contracts", hub=self.hub.currentText().lower(), limit=self.limit.currentData())
+    def request(self):
+        self.refresh.setEnabled(False)
+        self.status.setText("Refreshing active orders…")
+        self.owner.send("orders")
 
     def receive(self, msg):
-        if "contractStatus" in msg:
-            self.status.setText(msg["contractStatus"])
-        if "contracts" in msg:
-            self.snapshot = data = msg["contracts"]
-            hub = "Demo · Fictional contracts" if data["hub"] == "demo" else data["hub"].title()
-            self.stamp = f"{hub} · {datetime.now():%H:%M:%S} · Checked {data['checked']} of {data['total']} listings · {len(data['rows'])} fully priced"
-            self.status.setText("Scan complete." if not data["unavailable"] else f"{data['unavailable']} listings were unavailable.")
+        if not self.connected:
+            return
+        if "orderError" in msg:
+            self.refresh.setEnabled(True)
+            self.status.setText("Could not update orders. " + msg["orderError"] +
+                                (" Showing the previous snapshot." if self.rows else ""))
+        if "orders" in msg:
+            snapshot = msg["orders"]
+            self.rows = snapshot["rows"]
+            self.refresh.setEnabled(True)
+            stamp = datetime.fromtimestamp(snapshot["time"] / 1000)
+            self.status.setText(f"Retrieved {stamp:%b %d, %H:%M:%S} · " +
+                                (f"{len(self.rows)} active orders" if self.rows else "No active orders"))
             self.render()
-        if msg.get("contractDone"):
-            self.busy = False
-            self.scan.setText("Scan contracts")
-            self.hub.setEnabled(True)
-            self.limit.setEnabled(True)
 
     def render(self):
-        if not self.snapshot:
-            return
+        query = self.search.text().strip().casefold()
+        orders = [o for o in self.rows if (not self.side.currentIndex() or o["side"] == self.side.currentText())
+                  and query in f"{o['name']} {o['location']} {o['id']}".casefold()]
         table = self.table
         table.setSortingEnabled(False)
-        table.setRowCount(0)
-        query = self.query.text().strip().casefold()
-        for entry in self.snapshot["rows"]:
-            profit = entry["gross"] * (1 - self.tax.value()/100) - entry["price"]
-            if self.profitable.isChecked() and profit <= 0:
-                continue
-            if query not in entry["contents"].casefold() and query not in str(entry["id"]):
-                continue
-            expiry = datetime.fromisoformat(entry["expires"]).astimezone()
-            row = table.rowCount()
-            table.insertRow(row)
-            values = (entry["contents"], entry["price"], entry["gross"], profit,
-                      100 * profit / entry["price"], expiry.timestamp(), entry["id"])
-            for col, value in enumerate(values):
-                if col == 5:
-                    text = expiry.strftime("%b %d, %H:%M")
-                elif col in (0, 6):
-                    text = str(value)
-                else:
-                    text = number(value) + ("%" if col == 4 else "")
+        table.setRowCount(len(orders))
+        amounts = {"Buy": 0, "Sell": 0}
+        for row, order in enumerate(orders):
+            value = order["price"] * order["left"]
+            amounts[order["side"]] += value
+            values = (order["side"], order["name"], order["price"], order["left"], order["total"],
+                      value, order["location"], order["expires"], order["range"],
+                      "Corporation" if order["corporation"] else "Personal", order["id"])
+            for col, v in enumerate(values):
+                text = str(v) if isinstance(v, str) else number(v)
+                if col == 7:
+                    text = datetime.fromtimestamp(v / 1000).strftime("%Y-%m-%d %H:%M")
                 cell = Cell(text)
-                cell.value = value
-                if col:
+                cell.value = v
+                if col in (0, 5):
+                    cell.setForeground(QColor("#8ac5ff" if order["side"] == "Buy" else "#edc57e"))
+                if col in (2, 3, 4, 5):
                     cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                else:
-                    cell.setToolTip(text)
-                if col in (3, 4):
-                    cell.setForeground(QColor("#74ddb2" if profit > 0 else "#ffab91"))
                 table.setItem(row, col, cell)
         table.setSortingEnabled(True)
-        self.summary.setText(f"{self.stamp} · {table.rowCount()} shown")
-        self.summary.show()
-        self.selection()
-
-    def selection(self):
-        rows = self.table.selectionModel().selectedRows()
-        self.copy.setEnabled(bool(rows))
-        self.details.setPlainText(self.table.item(rows[0].row(), 0).text() if rows else "Select a row to inspect its contents.")
-
-    def copy_id(self):
-        rows = self.table.selectionModel().selectedRows()
-        if rows:
-            QApplication.clipboard().setText(self.table.item(rows[0].row(), 6).text())
+        table.resizeColumnsToContents()
+        self.summary.setText(f"{len(orders)} shown   ·   Buy {number(amounts['Buy'])} ISK   ·   Sell {number(amounts['Sell'])} ISK")
 
 
 class Window(QWidget):
@@ -445,25 +398,25 @@ class Window(QWidget):
         self.scan = QPushButton("Scan market")
         self.scan.setObjectName("primary")
         self.scan.clicked.connect(self.toggle_scan)
-        self.account = QPushButton("Link EVE character")
-        self.account.setCheckable(True)
-        row(QLabel("<b>Station Lens</b>"), None, self.account, self.hub,
-            self.limit, self.monitor, self.scan)
-
-        panel = QWidget()
-        bar = QHBoxLayout(panel)
-        self.client = QLineEdit()
-        self.client.setPlaceholderText("Public client ID only")
-        link = QPushButton("Sign in on CCP’s site")
-        link.clicked.connect(lambda: self.send("link", id=self.client.text().strip()))
+        self.account = QPushButton("Log in with EVE Online")
+        self.account.setEnabled(False)
+        self.account.clicked.connect(self.sign_in)
+        self.setup = QPushButton("ESI setup…")
+        self.setup.setEnabled(False)
+        self.setup.clicked.connect(self.configure_esi)
         self.unlink = QPushButton("Unlink")
         self.unlink.clicked.connect(lambda: self.send("unlink"))
+        self.unlink.hide()
+        self.character = QLabel("No character linked")
+        self.character.setTextFormat(Qt.TextFormat.PlainText)
         self.rates = QLabel()
-        for widget in (self.client, link, self.unlink, self.rates):
-            bar.addWidget(widget)
-        root.addWidget(panel)
-        panel.hide()
-        self.account.toggled.connect(panel.setVisible)
+        self.auth_status = QLabel()
+        self.auth_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.auth_status.setWordWrap(True)
+        self.auth_status.hide()
+        row(QLabel("<b>Station Lens</b>"), None, self.hub, self.limit, self.monitor, self.scan)
+        row(self.account, self.setup, self.unlink, None, self.character, self.rates)
+        root.addWidget(self.auth_status)
         self.title = QLabel("Choose a station or try Demo")
         self.title.setObjectName("title")
         self.status = QLabel()
@@ -554,11 +507,15 @@ class Window(QWidget):
         self.note.setObjectName("note")
         root.addWidget(self.note)
         self.restore_preferences()
-        self.contracts = ContractTab(self)
-        self.tabs.addTab(self.contracts, "Contract Arbitrage")
         self.overview = OverviewTab(self)
         self.tabs.addTab(self.overview, "Market Overview")
-        self.tabs.setCurrentIndex(self.settings.value("activeTab", 0, type=int))
+        self.orders = OrdersTab(self)
+        self.tabs.addTab(self.orders, "My Orders")
+        previous = self.settings.value("activeTab", 0, type=int)
+        default_tab = "overview" if previous == 2 else "trading"
+        self.views = ["trading", "overview", "orders"]
+        view = self.settings.value("view", default_tab)
+        self.tabs.setCurrentIndex(self.views.index(view) if view in self.views else 0)
         self.budget_mode(self.use_budget.isChecked())
         self.use_budget.toggled.connect(self.budget_mode)
         self.worker = QProcess(self)
@@ -584,7 +541,7 @@ class Window(QWidget):
         self.use_budget.setChecked(prefs.value("useBudget", True, type=bool))
         self.funded.setChecked(prefs.value("funded", False, type=bool))
         self.show_flagged.setChecked(prefs.value("showFlagged", True, type=bool))
-        self.account.setChecked(prefs.value("accountExpanded", False, type=bool))
+        self.client_id = prefs.value("esi/clientID", os.getenv("EVE_CLIENT_ID", ""), type=str).strip()
         sort = prefs.value("sort", "rank")
         if sort in columns:
             order = Qt.SortOrder.DescendingOrder if prefs.value("descending", False, type=bool) else Qt.SortOrder.AscendingOrder
@@ -598,6 +555,65 @@ class Window(QWidget):
                 if prefs.contains(path):
                     self.manual_fees.add(key)
                 box.valueChanged.connect(lambda _, k=key: self.mark_manual(k))
+
+    def auth_message(self, text):
+        self.auth_status.setText(text)
+        self.orders.status.setText(text)
+        self.auth_status.setVisible(bool(text))
+
+    def open_login(self, url):
+        target = QUrl(url)
+        if target.scheme() != "https" or target.host() != "login.eveonline.com":
+            self.auth_message("Unexpected EVE sign-in URL. Please try again.")
+            self.send("cancelLogin")
+        elif not QDesktopServices.openUrl(target):
+            self.auth_message("Could not open CCP sign-in. Check your default browser and try again.")
+            self.send("cancelLogin")
+        else:
+            self.auth_message("Select a character in your browser. Keep Station Lens open until the import finishes.")
+
+    def sign_in(self):
+        if not self.client_id:
+            self.configure_esi()
+            return
+        self.auth_message("Opening EVE Online sign-in…")
+        self.send("link", id=self.client_id)
+
+    def configure_esi(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("EVE Online · ESI setup")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Register a native application with CCP using PKCE, or use an existing client ID."))
+        portal = QPushButton("Open EVE Developers in browser")
+        portal.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://developers.eveonline.com/")))
+        layout.addWidget(portal)
+        for label, value in (("Callback URL", "http://127.0.0.1:48171/callback"),
+                             ("Skills and standings", "esi-skills.read_skills.v1  esi-characters.read_standings.v1"),
+                             ("Read active market orders", "esi-markets.read_character_orders.v1")):
+            layout.addWidget(QLabel(label))
+            field = QLineEdit(value)
+            field.setReadOnly(True)
+            layout.addWidget(field)
+        layout.addWidget(QLabel("Public client ID · Never enter a secret, password or token here."))
+        client = QLineEdit(self.client_id)
+        client.setPlaceholderText("Public client ID")
+        layout.addWidget(client)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        login = buttons.addButton("Save and log in", QDialogButtonBox.ButtonRole.AcceptRole)
+        login.setDefault(True)
+        def validate():
+            login.setEnabled(bool(re.fullmatch(r"[A-Za-z0-9_-]{8,100}", client.text().strip())))
+        client.textChanged.connect(validate)
+        validate()
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        client.setFocus()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.client_id = client.text().strip()
+            self.settings.setValue("esi/clientID", self.client_id)
+            self.settings.sync()
+            self.sign_in()
 
     def mark_manual(self, key):
         self.manual_fees.add(key)
@@ -615,7 +631,9 @@ class Window(QWidget):
         prefs.setValue("useBudget", self.use_budget.isChecked())
         prefs.setValue("funded", self.funded.isChecked())
         prefs.setValue("showFlagged", self.show_flagged.isChecked())
-        prefs.setValue("accountExpanded", self.account.isChecked())
+        prefs.setValue("view", self.views[self.tabs.currentIndex()])
+        for obsolete in ("contracts", "activeTab", "accountExpanded"):
+            prefs.remove(obsolete)
         header = self.table.horizontalHeader()
         prefs.setValue("sort", list(columns)[header.sortIndicatorSection()])
         prefs.setValue("descending", header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder)
@@ -717,13 +735,14 @@ class Window(QWidget):
     def stopped(self):
         self.scan.setEnabled(False)
         self.overview.refresh.setEnabled(False)
-        self.contracts.scan.setEnabled(False)
+        self.orders.login.setEnabled(False)
+        self.orders.refresh.setEnabled(False)
+        self.account.setEnabled(False)
+        self.setup.setEnabled(False)
         self.timer.stop()
         self.set_status("Scanner stopped. " + bytes(self.worker.readAllStandardError()).decode()[:300])
 
     def closeEvent(self, event):
-        self.contracts.save()
-        self.settings.setValue("activeTab", self.tabs.currentIndex())
         self.save_preferences()
         self.timer.stop()
         self.worker.closeWriteChannel()
@@ -783,25 +802,32 @@ class Window(QWidget):
     def receive(self):
         while self.worker.canReadLine():
             msg = json.loads(bytes(self.worker.readLine()))
-            self.contracts.receive(msg)
+            self.orders.receive(msg)
             if "overview" in msg:
                 self.overview.load(msg["overview"])
             if "status" in msg:
                 self.overview.progress.setText(msg["status"])
                 self.set_status(msg["status"])
+            if "authStatus" in msg:
+                self.auth_message(msg["authStatus"])
             if "url" in msg:
-                if not QDesktopServices.openUrl(QUrl(msg["url"])):
-                    self.set_status("Could not open CCP sign-in.")
+                self.open_login(msg["url"])
             if msg.get("done"):
                 self.set_busy(False)
             initial = "pilot" in msg and "data" in msg
             if "pilot" in msg:
+                self.account.setEnabled(True)
+                self.setup.setEnabled(True)
                 if not initial:
                     self.manual_fees.clear()
                 self.pilot = msg["pilot"]
+                self.orders.reset(self.pilot, msg.get("connected", False))
                 self.unlink.setVisible(bool(self.pilot))
-                self.account.setText(self.pilot["name"] if self.pilot else "Link EVE character")
-                self.client.setText(self.pilot["client_id"] if self.pilot else "")
+                self.character.setText(self.pilot["name"] if self.pilot else "No character linked")
+                self.account.setText("Refresh or switch character" if self.pilot else "Log in with EVE Online")
+                if self.pilot and not self.client_id:
+                    self.client_id = self.pilot["client_id"]
+                    self.settings.setValue("esi/clientID", self.client_id)
             if msg.get("data"):
                 self.data = d = msg["data"]
                 self.table.setRowCount(0)

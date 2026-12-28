@@ -2,7 +2,8 @@ import os
 import shutil
 import tempfile
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QCheckBox, QPushButton, QDoubleSpinBox
+from PyQt6.QtWidgets import QCheckBox, QPushButton, QDoubleSpinBox, QLineEdit
+from unittest.mock import patch
 
 config = tempfile.TemporaryDirectory()
 os.environ["XDG_CONFIG_HOME"] = config.name
@@ -23,7 +24,32 @@ def wait(condition):
         assert monotonic() < end, window.status.text()
 
 
-wait(lambda: window.unlink.isHidden())
+wait(lambda: window.account.isEnabled())
+
+
+def enter_client():
+    dialog = app.activeModalWidget()
+    client = next(field for field in dialog.findChildren(QLineEdit) if not field.isReadOnly())
+    button = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Save and log in")
+    assert not button.isEnabled()
+    client.setText("testclient")
+    button.click()
+
+
+window.client_id = ""
+with patch.object(window, "send") as send:
+    QTimer.singleShot(0, enter_client)
+    window.account.click()
+    send.assert_called_once_with("link", id="testclient")
+    window.account.click()
+    assert send.call_count == 2
+    with patch("desktop.QDesktopServices.openUrl", return_value=True) as browser:
+        window.open_login("https://login.eveonline.com/v2/oauth/authorize?state=test")
+        assert browser.call_args.args[0].host() == "login.eveonline.com"
+        window.open_login("https://example.com/")
+        assert browser.call_count == 1
+        send.assert_called_with("cancelLogin")
+print("ESI setup and browser handoff passed")
 if window.data:
     wait(lambda: window.table.rowCount())
     print(window.title.text())
@@ -32,7 +58,25 @@ window.scan.click()
 wait(lambda: not window.busy and window.data and window.data["hub"] == "demo" and window.table.rowCount())
 print(window.title.text(), window.count.text())
 trading_rows = window.table.rowCount()
+assert window.tabs.count() == 3
 window.tabs.setCurrentIndex(2)
+orders = window.orders
+orders.reset({"name": "Pilot"}, True)
+sample = dict(id="1", side="Buy", name="Tritanium", location="Jita IV", price=4, left=15,
+              total=30, expires=1800000000000, range="station", corporation=False)
+orders.receive({"orders": {"time": 1790000000000, "rows": [sample, dict(sample, side="Sell", id="2", price=5)]}})
+assert orders.table.rowCount() == 2 and orders.table.item(0, 5).value == 75
+orders.side.setCurrentText("Buy")
+assert orders.table.rowCount() == 1 and orders.table.item(0, 5).value == 60
+orders.search.setText("amarr")
+assert orders.table.rowCount() == 0
+orders.search.clear()
+orders.side.setCurrentText("Sell")
+assert orders.table.item(0, 0).text() == "Sell"
+orders.reset(None, False)
+assert orders.table.rowCount() == 0 and not orders.refresh.isEnabled()
+print("Character order filters, totals and unlink passed")
+window.tabs.setCurrentIndex(1)
 overview = window.overview
 assert overview.model.rowCount() == 12
 overview.query.setText("tritanium")
@@ -53,28 +97,6 @@ assert window.data is not original
 assert window.table.rowCount() == trading_rows
 print("Overview search, independent refresh and full scan passed")
 window.tabs.setCurrentIndex(1)
-tab = window.contracts
-tab.limit.setCurrentIndex(tab.limit.findData("all"))
-tab.hub.setCurrentText("Demo")
-tab.tax.setValue(7.5)
-tab.scan.click()
-wait(lambda: not tab.busy)
-assert tab.table.rowCount() == 2
-assert tab.table.item(0, 3).value == 16625
-tab.table.selectRow(0)
-tab.copy.click()
-assert app.clipboard().text() == "2"
-tab.profitable.click()
-assert tab.table.rowCount() == 3
-tab.query.setText("Pyerite")
-assert tab.table.rowCount() == 1
-tab.tax.setValue(10)
-assert tab.table.item(0, 3).value == 14500
-window.tabs.setCurrentIndex(0)
-assert window.table.rowCount() == trading_rows
-window.tabs.setCurrentIndex(1)
-assert tab.table.rowCount() == 1
-print("Contract tab, taxes, filters and switching passed")
 window.table.sortItems(5, Qt.SortOrder.DescendingOrder)
 window.search.setText("no matches here")
 assert window.count.text().startswith("0 shown")
@@ -142,10 +164,11 @@ window.close()
 assert not window.worker.processId()
 window = Window(shutil.which("node"))
 assert visible_columns() == [1, 5]
+assert window.client_id == "testclient"
 wait(lambda: window.monitor.isChecked() and not window.busy)
 assert window.data["hub"] == "demo"
 assert window.limit.currentData() == 120
-assert window.tabs.currentIndex() == 1 and window.contracts.tax.value() == 10
+assert window.tabs.currentIndex() == 1
 assert not window.exclusions and window.thresholds["volatile"] == 42
 assert window.inputs["tax"].value() == 4.25
 assert window.inputs["pressure"].value() == 45

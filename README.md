@@ -10,12 +10,20 @@ Select a hub and click **Refresh order book** to browse all items with public or
 
 **Station Trading** also fills this overview before collecting regional history. Choose 500, 1,000, 2,500 or **All spreads** for deeper coverage. All spreads requests history for every item with a positive spread. With no cache, allow about 11 minutes per 1,000 items at the app's 95-request-per-minute pace. The order book is a snapshot from the start of the scan. Check fresh prices after a long scan. Cancelling retains the previous completed plan and any overview already loaded.
 
-Both detailed scanners default to 500. On upgrade, a saved 250-item trading scan or 60/250-contract scan moves to 500 once. Subsequent selections are remembered.
+Detailed scans default to 500 items. Later selections are remembered.
 
-## Contract Arbitrage
+## EVE character import
 
-Switch tabs to scan the newest 25–2,500 public item exchanges at a hub station or choose **All eligible** to check every qualifying listing. Select Demo for fictional listings. Contract scans and station trading run independently. The contract tab remembers its own station, scan size, sales tax and profit filter.
+Click **Log in with EVE Online**. On first use, enter the public client ID of a native EVE application in **ESI setup**. You can also supply it through EVE_CLIENT_ID. Register the app at https://developers.eveonline.com/ with the following settings.
 
-The scanner combines repeated stacks and estimates selling the entire bundle into station buy orders, taking the highest available prices first and respecting minimum quantities. It skips requests for items, recognized blueprint records and bundles without sufficient bids. Net profit equals gross bids after sales tax minus the contract price. ROI divides that profit by the contract price. Each contract is priced independently, so two rows may rely on the same orders.
+- Callback URL — `http://127.0.0.1:48171/callback`
+- Read-only scopes — `esi-skills.read_skills.v1`, `esi-characters.read_standings.v1` and `esi-markets.read_character_orders.v1`
+- Sign-in flow — authorization code with PKCE
 
-Select a row to review its contents and copy the contract ID. Verify the listing and current bids in EVE. Cached prices, item condition and changes since the scan can affect actual proceeds. Station Lens does not accept contracts or place orders.
+Choose **Save and log in**. Select a character and approve access on CCP’s website. Keep Station Lens open. The app verifies the sign-in and reads the character’s skills and standings from ESI to calculate station fees. It stores the public client ID and imported character and fee data locally. It does not save access or refresh tokens. **Refresh or switch character** repeats the import. **Unlink** removes the imported data and resets fees to base rates while retaining the public application ID.
+
+## My Orders
+
+Enable `esi-markets.read_character_orders.v1` in your EVE application and sign in again. **My Orders** loads the connected character’s active buy and sell orders across all locations. Search by item, location or order ID. Buy and sell totals reflect the visible rows at their remaining quantities before fees. Unknown locations appear by ID.
+
+Use **Refresh orders** for the latest ESI snapshot. EVE may cache responses. Station Lens renews authorization as needed while running and keeps orders and tokens in memory only. Sign in again after restarting to access private orders. Switching characters or unlinking clears the previous character's orders. This view cannot place, modify or cancel orders.

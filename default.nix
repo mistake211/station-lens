@@ -4,7 +4,6 @@ let
     mkdir -p $out
     cp ${./app.mjs} $out/app.mjs
     cp ${./market.mjs} $out/market.mjs
-    cp ${./contracts.mjs} $out/contracts.mjs
     cp ${./throttle.mjs} $out/throttle.mjs
     cp ${./account.mjs} $out/account.mjs
     cp ${./desktop.py} $out/desktop.py

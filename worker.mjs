@@ -1,5 +1,4 @@
-import {contracts} from "./contracts.mjs"
-import {pilot,unlink,authorize,complete} from "./account.mjs"
+import {pilot,unlink,authorize,complete,activeOrders} from "./account.mjs"
 import {createInterface} from "node:readline"
 import {plan} from "./plan.mjs"
 import {createServer} from 'node:http'
@@ -34,16 +33,20 @@ function login(id){
    if(req.headers.host!=='127.0.0.1:48171'||callback.pathname!=='/callback')return res.writeHead(404).end()
    const result=await complete(callback)
    if(result===undefined)return res.writeHead(400).end('Invalid or expired sign-in.')
-   if(result)send({pilot:result})
-   const status=result?'Fees imported. Return to Station Lens.':'Sign-in cancelled.'
-   send({status})
+   if(result){
+    orderGeneration++
+    send({pilot:result,connected:true})
+    loadOrders()
+   }
+   const status=result?'Character connected. Return to Station Lens.':'Sign-in cancelled.'
+   send({authStatus:status})
    res.end(status)
-  }catch(e){send({status:e.message});res.writeHead(500).end('Sign-in failed. Return to Station Lens.')}
+  }catch(e){send({authStatus:e.message});res.writeHead(500).end('Sign-in failed. Return to Station Lens.')}
   stopLogin()
  })
- listener.on('error',e=>{stopLogin();send({status:e.message})})
+ listener.on('error',e=>{stopLogin();send({authStatus:e.message})})
  listener.listen(48171,'127.0.0.1',()=>send({url}))
- expiry=setTimeout(stopLogin,600000)
+ expiry=setTimeout(()=>{stopLogin();send({authStatus:'Sign-in expired. Log in again to continue.'})},600000)
 }
 async function run({hub,limit}){
  if(controller)return
@@ -84,17 +87,19 @@ async function run({hub,limit}){
  }catch(e){send({status:controller.signal.aborted?'Scan cancelled.':e.message})}
  finally{clearInterval(heartbeat);controller.abort();controller=null;send({done:true})}
 }
-let contractScan
-async function scanContracts({hub,limit}){
- if(contractScan)return
- contractScan=new AbortController()
- const {signal}=contractScan
+let orderGeneration=0,loadingGeneration
+async function loadOrders(){
+ const generation=orderGeneration
+ if(loadingGeneration===generation)return
+ loadingGeneration=generation
  try{
-  const result=await contracts(hub,limit,status=>{if(!signal.aborted)send({contractStatus:status})},signal)
-  signal.throwIfAborted()
-  send({contracts:result})
- }catch(e){send({contractStatus:signal.aborted?"Contract scan cancelled.":e.message})}
- finally{contractScan.abort();contractScan=null;send({contractDone:true})}
+  const orders=await activeOrders()
+  if(generation===orderGeneration)send({orders})
+ }catch(e){
+  if(generation===orderGeneration)send({orderError:e.message})
+ }finally{
+  if(loadingGeneration===generation)loadingGeneration=undefined
+ }
 }
 const input=createInterface({input:process.stdin})
 input.on('close',()=>process.exit())
@@ -102,13 +107,13 @@ input.on('line',async line=>{
  try{
   const msg=JSON.parse(line)
   switch(msg.action){
-   case 'contracts':return scanContracts(msg)
-   case 'cancelContracts':return contractScan?.abort()
+   case "orders":return loadOrders()
    case 'scan':return run(msg)
    case 'cancel':return controller?.abort()
    case 'plan':return send({items:plan(snapshot?.rows||[],msg.options),budget:msg.options.budget})
-   case 'link':return login(msg.id)
-   case 'unlink':stopLogin();await unlink();return send({pilot:null})
+   case 'link':try{return login(msg.id)}catch(e){return send({authStatus:e.message})}
+   case 'cancelLogin':return stopLogin()
+   case "unlink":orderGeneration++;stopLogin();await unlink();return send({pilot:null,authStatus:'Character unlinked.'})
   }
  }catch(e){send({status:e.message})}
 })
